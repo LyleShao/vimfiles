@@ -304,7 +304,7 @@ function! s:Reset(p) abort
   endfor
   let a:p.nonansi = 0
   let a:p.portScope = 0
-  let a:p.actuals = []
+  let a:p.uses = []
   let a:p.enumNames = {}
   let a:p.headerPairs = []
   let a:p.headerNames = {}
@@ -336,6 +336,11 @@ function! s:PortDeclParts(p, parts, header) abort
   let t = a:p.t
   let out = []
   for [l,r] in a:parts
+    " A misplaced parameter has already been isolated and diagnosed by S23.
+    if index(['parameter','localparam'],t[l])>=0
+      call add(out,[l,r])
+      continue
+    endif
     let i = l
     let named = 0
     let typed = !a:p.sv
@@ -372,18 +377,20 @@ function! s:PortDeclParts(p, parts, header) abort
 endfunction
 
 " port: 0 body, 1 module ports, 2 module parameters.
-function! s:Decl(p, start, stop, port) abort
+function! s:Decl(p, parts, port) abort
+  if empty(a:parts) | return | endif
   let t = a:p.t
   let dir = ''
   let kind = a:port==2 ? 'wire' : ''
   let param = a:port==2 ? 'parameter' : ''
   let signed = 0
   let packed = []
-  let parts = s:Parts(a:p,a:start,a:stop,',')
-  if a:port==1 || (!a:port && a:p.nonansi && index(s:directions,t[a:start])>=0)
+  let parts = a:parts
+  if a:port==1 || (!a:port && a:p.nonansi && index(s:directions,t[parts[0][0]])>=0)
     let parts = s:PortDeclParts(a:p,parts,a:port==1)
   endif
   for [i,end] in parts
+    let firstToken = i
     if i >= end
       if !a:port | call s:Flag(a:p,i-1,'S17','声明列表末尾多出逗号') | endif
       continue
@@ -394,13 +401,14 @@ function! s:Decl(p, start, stop, port) abort
         let i += 1
         let param = ''
       endif
-      if t[i] ==# 'parameter' || t[i] ==# 'localparam'
+      if i<end && (t[i] ==# 'parameter' || t[i] ==# 'localparam')
+        let dir = ''
         let param = t[i]
         let i += 1
       endif
       let kind = 'wire'
       if t[i] ==# 'var' | let i += 1 | let kind = 'logic' | endif
-      if index(s:types,t[i])>=0 || has_key(a:p.types,t[i])
+      if i<end && (index(s:types,t[i])>=0 || has_key(a:p.types,t[i]))
         let kind = t[i]
         let i += 1
         if kind ==# 'wire' && index(['logic','bit','reg'],t[i])>=0 | let i += 1 | endif
@@ -410,6 +418,7 @@ function! s:Decl(p, start, stop, port) abort
       let first = i
       let [i,packed] = s:Bounds(a:p,i,end,1)
       if i < 0 | let a:p.portScope=0 | return | endif
+      if i>first | call s:CollectNames(a:p,first,i,'D14',{}) | endif
       for j in range(first,i-1)
         if get(get(a:p.decls,t[j],{}),'dir','') ==# 'input' && index(t[first:i-1],'(')<0
           call s:Flag(a:p,j,'03.01','固定声明范围不能依赖输入 '.t[j])
@@ -418,7 +427,11 @@ function! s:Decl(p, start, stop, port) abort
       endfor
     endif
     if empty(kind) || i>=end || t[i] !~# s:id || t[i] ==# 'escaped_id'
-      let a:p.portScope = 0
+      if a:port && (i>=end || t[i]==# '=') && !a:p.uncertain
+        call s:Flag(a:p,firstToken,'S23',a:port==2 ? '参数声明缺少参数名' : '端口声明缺少端口名')
+      else
+        let a:p.portScope = 0
+      endif
       let a:p.complete = 0
       continue
     endif
@@ -434,14 +447,27 @@ function! s:Decl(p, start, stop, port) abort
       continue
     endif
     let actual = empty(param) ? kind : param
+    if j>i+1 | call s:CollectNames(a:p,i+1,j,'D14',{}) | endif
     let d = {'kind':actual,'dir':dir,'signed':signed,'dims':unpacked+packed,'array':unpacked,
           \ 'w':empty(packed) ? (index(['integer','int'],kind)>=0 ? 32 : 1) :
           \ (len(packed)==1 && !empty(packed[0]) ? abs(packed[0][0]-packed[0][1])+1 : 0),
           \ 'idx':i,'read':0,'write':j<end}
     if has_key(a:p.decls,name)
       let old = a:p.decls[name]
-      if get(a:p,'nonansi',0) && !empty(old.dir) && empty(dir) && old.kind ==# 'wire' && index(['reg','logic','wire'],actual)>=0 && old.dims ==# d.dims
-        let d.dir = old.dir
+      " In a non-ANSI port list, direction and storage may be split.
+      if a:p.nonansi && empty(old.dir)!=empty(dir) && old.dims ==# d.dims
+            \ && (empty(dir) ? old.kind : actual)==# 'wire'
+            \ && index(['reg','logic','wire'],empty(dir) ? actual : old.kind)>=0
+            \ && !get(old,'merged',0)
+        if empty(dir)
+          let d.dir = old.dir
+        else
+          let d.kind = old.kind
+        endif
+        let d.read = old.read
+        let d.write = d.write || old.write
+        let d.signed = d.signed || old.signed
+        let d.merged = 1
       else
         call s:Flag(a:p,i,'02.01',name.' 重复声明，首次在第 '.a:p.lines[old.idx].' 行')
         let a:p.shadow[name] = 1
@@ -457,6 +483,7 @@ function! s:Decl(p, start, stop, port) abort
         let value = s:Num(a:p,j+1,end)
         if value isnot v:null | let a:p.const[name] = value | endif
       endif
+      call s:CollectNames(a:p,j+1,end,'D14',{})
       call s:Expr(a:p,j+1,end,{})
     endif
   endfor
@@ -792,13 +819,20 @@ function! s:Checks(p,i,op,end,proc) abort
 endfunction
 
 
-" Keep actuals separate from the child port names and parameter overrides.
-" Store token indices, not names alone, so multi-line errors point to the use.
-function! s:Actual(p, l, r, check) abort
+" D14 checks ordinary RTL expressions. Only P09 checks port actuals.
+" An empty code preserves the read/write exclusions of opaque connections.
+function! s:CollectNames(p, l, r, code, locals) abort
   let t = a:p.t
-  if a:l >= a:r | return | endif
+  let connection = a:code!=# 'D14'
+  if a:l>=a:r || (!connection && !a:p.portScope) | return | endif
+  let skip = a:l
   for i in range(a:l,a:r-1)
+    if i<skip | continue | endif
     let x = t[i]
+    if x==# '(' && t[i+1]==# '*'
+      let skip = s:AfterAttributes(a:p,i)
+      continue
+    endif
     if x !~# s:id || has_key(a:p.literalEnd,i) || x==# 'escaped_id' || x==# '__sv_string__'
           \ || (i>a:l && index(['.','::',"'"],t[i-1])>=0)
           \ || index(['::','(',"'"],t[i+1])>=0
@@ -809,17 +843,20 @@ function! s:Actual(p, l, r, check) abort
           \ || (i>a:l && t[i-1]=~# '^\d' && x=~# '^\%([munpf]\?s\|[eE][0-9_]*\)$')
       continue
     endif
-    let a:p.shadow[x] = 1
-    if !a:check || !a:p.portScope || x[0]==# '$' | continue | endif
+    if connection | let a:p.shadow[x] = 1 | endif
+    if empty(a:code) || !a:p.portScope || has_key(a:p.decls,x) || has_key(a:locals,x)
+          \ || index(s:keywords,x)>=0 || (a:p.sv && index(s:svkeys,x)>=0)
+      continue
+    endif
     let after = i+1
     while after<a:r && t[after]==# '[' && has_key(a:p.pair,after)
       let after = a:p.pair[after]+1
     endwhile
     if after<a:r && t[after]==# '.' | continue | endif
-    if a:p.sv && index(['null','this','super','default','inside','with','type','int','bit','logic','signed','unsigned'],x)>=0
+    if a:p.sv && index(['null','this','super','default','inside','with','type','iff','matches','tagged','shortreal'],x)>=0
       continue
     endif
-    call add(a:p.actuals,i)
+    call add(a:p.uses,[i,a:code])
   endfor
 endfunction
 
@@ -827,7 +864,7 @@ function! s:Ports(p,l,r,param,gen) abort
   let t = a:p.t
   let names = {}
   let style = ''
-  let check = !a:param && !a:gen
+  let code = !a:param && !a:gen ? 'P09' : ''
   for [i,j] in s:Parts(a:p,a:l,a:r,',')
     let mode = t[i]==# '.' ? 'named' : 'pos'
     if !empty(style) && style!=#mode
@@ -836,7 +873,7 @@ function! s:Ports(p,l,r,param,gen) abort
     endif
     let style = mode
     if mode==# 'pos'
-      call s:Actual(a:p,i,j,check)
+      call s:CollectNames(a:p,i,j,code,{})
       continue
     endif
     while i<j && t[i]==# '.'
@@ -852,11 +889,11 @@ function! s:Ports(p,l,r,param,gen) abort
         if t[i+2]==# '('
           let close = get(a:p.pair,i+2,j)
           if close>=j | break | endif
-          call s:Actual(a:p,i+3,close,check)
+          call s:CollectNames(a:p,i+3,close,code,{})
           let next = close+1
         else
           " SystemVerilog .name is a connection, .name() is open.
-          call s:Actual(a:p,i+1,i+2,check && a:p.sv)
+          call s:CollectNames(a:p,i+1,i+2,a:p.sv ? code : '',{})
           let next = i+2
         endif
       else
@@ -870,7 +907,7 @@ function! s:Ports(p,l,r,param,gen) abort
 endfunction
 
 " Only resolve against a complete parent module, including later declarations.
-function! s:CheckConnections(p) abort
+function! s:CheckNames(p) abort
   let t = a:p.t
   for i in a:p.headerPairs
     if !a:p.sv || (!empty(get(get(a:p.decls,t[i],{}),'dir','')) && !empty(get(get(a:p.decls,t[i+1],{}),'dir','')))
@@ -880,33 +917,47 @@ function! s:CheckConnections(p) abort
       let a:p.portScope = 0
     endif
   endfor
-  if !a:p.portScope || empty(a:p.actuals) || s:Opaque(a:p,a:p.firstline,a:p.lastline)
+  if !a:p.portScope || empty(a:p.uses) || s:Opaque(a:p,a:p.firstline,a:p.lastline)
     return
   endif
-  for i in a:p.actuals
+  for [i,code] in a:p.uses
     let x = t[i]
     if !has_key(a:p.decls,x) && !has_key(a:p.enumNames,x) && !has_key(a:p.instances,x)
           \ && !has_key(a:p.types,x) && !has_key(a:p.calls,x)
-      call s:Flag(a:p,i,'P09','例化连接信号 '.x.' 未在当前模块声明')
+      let prefix = code==# 'P09' ? '例化连接信号 ' : '信号 '
+      call s:Flag(a:p,i,code,prefix.x.' 未在当前模块声明')
     endif
   endfor
 endfunction
 
-function! s:Instance(p,i,end,gen) abort
+" Look ahead without binding ports or emitting diagnostics. The same syntax
+" identifies the next statement after a missing ';' and parses the instance.
+function! s:InstanceHead(p,start,stop) abort
   let t = a:p.t
-  let j = a:i+1
+  let j = a:start
   if t[j]==# '#' && t[j+1]==# '(' && has_key(a:p.pair,j+1)
-    call s:Ports(a:p,j+2,a:p.pair[j+1],1,a:gen)
     let j = a:p.pair[j+1]+1
   endif
-  let found = 0
-  while j<a:end && t[j]=~# s:id
-    let open = j+1
-    while open<a:end && t[open]==# '[' && has_key(a:p.pair,open)
-      let open = a:p.pair[open]+1
-    endwhile
-    if open>=a:end || t[open]!=# '(' || !has_key(a:p.pair,open) | break | endif
-    let found = 1
+  if j>=a:stop || t[j]!~# s:id | return [] | endif
+  let open = j+1
+  while open<a:stop && t[open]==# '[' && has_key(a:p.pair,open)
+    let open = a:p.pair[open]+1
+  endwhile
+  if open>=a:stop || t[open]!=# '(' || get(a:p.pair,open,a:stop)>=a:stop
+    return []
+  endif
+  return [j,open]
+endfunction
+
+function! s:Instance(p,i,end,gen) abort
+  let t = a:p.t
+  let head = s:InstanceHead(a:p,a:i+1,a:end)
+  if empty(head) | return 0 | endif
+  if t[a:i+1]==# '#'
+    call s:Ports(a:p,a:i+3,a:p.pair[a:i+2],1,a:gen)
+  endif
+  while !empty(head)
+    let [j,open] = head
     let name = t[j]
     if !a:gen
       if has_key(a:p.instances,name)
@@ -917,12 +968,12 @@ function! s:Instance(p,i,end,gen) abort
     call s:Ports(a:p,open+1,a:p.pair[open],0,a:gen)
     let j = a:p.pair[open]+1
     if t[j]!=# ',' | break | endif
-    let j += 1
+    let head = s:InstanceHead(a:p,j+1,a:end)
   endwhile
-  if found && j==a:end && t[j]!=# ';'
+  if j==a:end && t[j]!=# ';'
     call s:Flag(a:p,j-1,'P08','例化语句末尾缺少分号')
   endif
-  return found
+  return 1
 endfunction
 
 function! s:Routine(p,i,stop) abort
@@ -972,6 +1023,10 @@ function! s:Finish(p,full) abort
     endfor
   endfor
   if !a:full || !a:p.complete | return | endif
+  " A use preceding its declaration cannot be counted reliably in one pass.
+  for [i,code] in a:p.uses
+    if has_key(a:p.decls,t[i]) | let a:p.shadow[t[i]]=1 | endif
+  endfor
   for ln in keys(a:p.c.errors)
     if str2nr(ln)>=a:p.firstline && str2nr(ln)<=a:p.lastline | return | endif
   endfor
@@ -1012,6 +1067,7 @@ function! s:Event(p,i,proc) abort
       let a:proc.style='ff'
     endif
   endif
+  if !a:proc.gen | call s:CollectNames(a:p,l,r,'D14',a:proc.locals) | endif
   call s:Expr(a:p,l,r,a:proc)
   let known = {}
   let plain = 1
@@ -1059,6 +1115,7 @@ function! s:Case(p,i,close,proc,gen,depth) abort
       endwhile
       if j>=last | let a:p.complete=0 | return last+1 | endif
       for [x,y] in s:Parts(a:p,start,j,',')
+        if !a:gen && !empty(a:proc) | call s:CollectNames(a:p,x,y,'D14',a:proc.locals) | endif
         call s:Expr(a:p,x,y,a:proc)
         if t[a:i]!=# 'case' | continue | endif
         let v=s:Num(a:p,x,y)
@@ -1081,7 +1138,7 @@ endfunction
 function! s:Process(p,i,gen,depth) abort
   let t=a:p.t
   let kind=t[a:i]
-  let proc={'id':a:i,'kind':kind,'locals':{},'ops':{},'styles':[],'mixed':{},'events':0,
+  let proc={'id':a:i,'kind':kind,'locals':{},'gen':a:gen,'ops':{},'styles':[],'mixed':{},'events':0,
         \ 'style':kind==# 'always_ff'?'ff':kind==# 'always_comb'?'comb':''}
   let i=a:i+1
   if t[i]==# '@' | let i=s:Event(a:p,i,proc) | endif
@@ -1103,6 +1160,135 @@ function! s:Process(p,i,gen,depth) abort
 endfunction
 
 
+" Keep top-level declaration ranges even after a bad separator. Only report
+" the first list error, but recover the names on both sides for D14 and P09.
+function! s:HeaderParts(p,open,param) abort
+  let t=a:p.t
+  let i=a:open+1
+  let stop=a:p.pair[a:open]
+  let first=i
+  let parts=[]
+  let reported=0
+  while i<stop
+    let x=t[i]
+    let param=index(['parameter','localparam'],x)>=0
+    let dir=index(['input','output','inout'],x)>=0 || (a:p.sv && x==# 'ref')
+    if !reported
+      if x==# ';'
+        call s:Flag(a:p,i,'S23',(a:param?'参数':'端口').'列表内不能使用分号，各项之间用逗号分隔')
+        let reported=1
+      elseif param && !a:param
+        call s:Flag(a:p,i,'S23',x.' 不能放在端口列表中，请移入模块名后的 #(...) 或模块体')
+        let reported=1
+      elseif param && i>first
+        call s:Flag(a:p,i-1,'S23','参数声明之间缺少逗号')
+        let reported=1
+      elseif dir && a:param
+        call s:Flag(a:p,i,'S23',x.' 端口声明应放在 #(...) 后的端口列表中')
+        let reported=1
+      endif
+    endif
+    if x==# ',' || x==# ';'
+      call add(parts,[first,i])
+      let first=i+1
+    elseif i>first && (param || (dir && (a:param || index(['parameter','localparam'],t[first])>=0)))
+      " A new declaration after a missing comma. Ordinary port-to-port
+      " boundaries stay with PortDeclParts so P10 retains its own location.
+      call add(parts,[first,i])
+      let first=i
+    endif
+    let i=get(a:p.pair,i,i)+1
+  endwhile
+  if first<stop | call add(parts,[first,stop]) | endif
+  if reported | let a:p.complete=0 | endif
+  return parts
+endfunction
+
+function! s:ModuleHeader(p,i,end) abort
+  call s:Reset(a:p)
+  let t=a:p.t
+  let a:p.firstline=a:p.lines[a:i]
+  let a:p.complete=!a:p.uncertain
+  let a:p.portScope=t[a:end]==# ';'
+  let j=a:i+1
+  if a:p.sv && index(['automatic','static'],t[j])>=0 | let j+=1 | endif
+  if t[j]==# '#'
+    call s:Flag(a:p,j,'S22','模块名必须在 #(...) 之前，例如 module dff #(parameter DW = 8) (...)')
+    " Recover the misplaced name so the port list can still be checked.
+    let a:p.complete=0
+    if t[j+1]!=# '(' || !has_key(a:p.pair,j+1)
+      let a:p.portScope=0
+      return
+    endif
+    call s:Decl(a:p,s:HeaderParts(a:p,j+1,1),2)
+    let j=a:p.pair[j+1]+1
+    if t[j]=~#s:id
+      let j+=1
+    else
+      let a:p.portScope=0
+    endif
+  elseif j>=a:end || t[j]!~#s:id || index(s:keywords,t[j])>=0 || (a:p.sv && index(s:svkeys,t[j])>=0)
+    call s:Flag(a:p,a:i,'S22','module 后缺少有效的模块名')
+    let a:p.complete=0
+    let a:p.portScope=0
+    return
+  else
+    let j+=1
+  endif
+  if t[j]==# '#'
+    if t[j+1]!=# '(' || !has_key(a:p.pair,j+1)
+      if t[j+1]!=# '(' | call s:Flag(a:p,j,'S22','模块参数列表应使用 #(...)') | endif
+      let a:p.complete=0
+      let a:p.portScope=0
+      return
+    endif
+    call s:Decl(a:p,s:HeaderParts(a:p,j+1,1),2)
+    let j=a:p.pair[j+1]+1
+  endif
+  if t[j]==# '(' && has_key(a:p.pair,j)
+    let parts=s:HeaderParts(a:p,j,0)
+    if j+1<a:p.pair[j] && index(s:directions,t[j+1])<0 && index(s:types,t[j+1])<0
+      let a:p.nonansi=1
+      let a:p.complete=0
+      for [l,r] in parts
+        if l>=r || !empty(filter(t[l:r-1],{_,x->x!~#s:id}))
+          let a:p.portScope=0
+          continue
+        endif
+        for pos in range(l,r-1)
+          let a:p.headerNames[t[pos]]=1
+          if pos+1<r | call add(a:p.headerPairs,pos) | endif
+        endfor
+      endfor
+    else
+      call s:Decl(a:p,parts,1)
+    endif
+    let j=a:p.pair[j]+1
+  endif
+  if j!=a:end
+    if t[j]==# '#' | call s:Flag(a:p,j,'S22','模块参数列表必须放在端口列表之前') | endif
+    let a:p.portScope=0
+    let a:p.complete=0
+  endif
+endfunction
+
+" Keep only the declared names local, not the signals in their initializers.
+function! s:LocalDecl(p,l,r,proc) abort
+  let t = a:p.t
+  for [i,stop] in s:Parts(a:p,a:l,a:r,',')
+    while i<stop && (index(s:types,t[i])>=0 || has_key(a:p.types,t[i])
+          \ || index(['automatic','static','var','signed','unsigned'],t[i])>=0)
+      let i+=1
+    endwhile
+    while i<stop && t[i]==# '[' && has_key(a:p.pair,i)
+      let i=a:p.pair[i]+1
+    endwhile
+    if i>=stop || t[i]!~#s:id | continue | endif
+    let a:proc.locals[t[i]]=1
+    if !a:proc.gen | call s:CollectNames(a:p,i+1,stop,'D14',a:proc.locals) | endif
+  endfor
+endfunction
+
 function! s:Statement(p,i,end,proc,gen) abort
   let t=a:p.t
   let i=a:i
@@ -1110,53 +1296,28 @@ function! s:Statement(p,i,end,proc,gen) abort
   let end=a:end
   let procedural=!empty(a:proc)
   if k==# 'module' || k==# 'macromodule'
-    call s:Reset(a:p)
-    let a:p.complete=!a:p.uncertain
-    let a:p.firstline=a:p.lines[i]
-    let a:p.portScope=t[end]==# ';'
-    let j=i+2
-    if t[j]==# '#' && has_key(a:p.pair,j+1)
-      call s:Decl(a:p,j+2,a:p.pair[j+1],2)
-      let j=a:p.pair[j+1]+1
-    endif
-    if t[j]==# '(' && has_key(a:p.pair,j)
-      if j+1<a:p.pair[j] && index(s:directions,t[j+1])<0 && index(s:types,t[j+1])<0
-        let a:p.nonansi=1
-        let a:p.complete=0
-        for [l,r] in s:Parts(a:p,j+1,a:p.pair[j],',')
-          if l>=r || !empty(filter(t[l:r-1],{_,x->x!~#s:id}))
-            let a:p.portScope=0
-            continue
-          endif
-          for pos in range(l,r-1)
-            let a:p.headerNames[t[pos]]=1
-            if pos+1<r | call add(a:p.headerPairs,pos) | endif
-          endfor
-        endfor
-      else
-        call s:Decl(a:p,j+1,a:p.pair[j],1)
-      endif
-      let j=a:p.pair[j]+1
-    endif
-    if j!=end | let a:p.portScope=0 | endif
+    call s:ModuleHeader(a:p,i,end)
     return
   elseif k==# 'typedef'
     call s:Type(a:p,i,end)
     return
   elseif index(s:types,k)>=0 || has_key(a:p.types,k) || index(['automatic','static','var'],k)>=0
     if procedural
-      for id in t[i+1:end-1]
-        if id =~# s:id | let a:proc.locals[id] = 1 | endif
-      endfor
+      call s:LocalDecl(a:p,i,end,a:proc)
       let a:p.complete=0
     elseif !a:gen
-      call s:Decl(a:p,i,end,0)
+      call s:Decl(a:p,s:Parts(a:p,i,end,','),0)
     endif
     return
   elseif !procedural && k!=# 'assign' && k=~#s:id && s:Instance(a:p,i,end,a:gen)
     return
   endif
   let start=i+(k==# 'assign')
+  " Check both sides, including selects, concatenations and multi-assigns.
+  " An incomplete statement is left to the syntax checks.
+  if !a:gen && t[end]==# ';' && (k==# 'assign' || procedural)
+    call s:CollectNames(a:p,start,end,'D14',get(a:proc,'locals',{}))
+  endif
   let op=start+1
   while op<end
     if t[op]==# '.' | let op+=2
@@ -1189,9 +1350,24 @@ function! s:Statement(p,i,end,proc,gen) abort
   endif
 endfunction
 
+let s:moduleStarts = s:types + s:netKinds + split('assign always always_ff always_comb always_latch initial final generate if for case casez casex function task typedef')
+
+" An attribute preceding an instance belongs to that instance, not the RHS.
+function! s:AfterAttributes(p,i) abort
+  let t = a:p.t
+  let i = a:i
+  while t[i]==# '(' && t[i+1]==# '*'
+    let close = get(a:p.pair,i,-1)
+    if close<i+4 || t[close-1]!=# '*' | break | endif
+    let i = close+1
+  endwhile
+  return i
+endfunction
+
 function! s:Item(p,i,proc,gen,depth) abort
   let t=a:p.t
   let i=a:i
+  if i<a:p.limit && t[i]==# '(' | let i=s:AfterAttributes(a:p,i) | endif
   if i>=a:p.limit || a:depth>22 | let a:p.complete=0 | return a:p.limit | endif
   let k=t[i]
   let procedural=!empty(a:proc)
@@ -1206,10 +1382,16 @@ function! s:Item(p,i,proc,gen,depth) abort
     if t[i]==# ':' | let label=t[i+1] | let i+=2 | endif
     let gen=a:gen?a:gen:(k==# 'generate'?1:(!procedural?2:0))
     if gen | let a:p.complete=0 | endif
+    if procedural
+      let outer=a:proc.locals
+      let a:proc.locals=copy(outer)
+    endif
     while i<a:p.limit && t[i]!=#closing
-      if t[i]==# 'endmodule' | return i | endif
+      if t[i]==# 'endmodule' | break | endif
       let i=s:Item(a:p,i,a:proc,gen,a:depth+1)
     endwhile
+    if procedural | let a:proc.locals=outer | endif
+    if t[i]==# 'endmodule' | return i | endif
     if get(t,i+1,'')==# ':'
       if !empty(label) && label!=#t[i+2]
         call s:Flag(a:p,i+2,'S19','结束标签 '.t[i+2].' 与起始标签 '.label.' 不一致')
@@ -1229,7 +1411,9 @@ function! s:Item(p,i,proc,gen,depth) abort
       if a:proc.kind==# 'always_comb'
         call s:Flag(a:p,i,'06.01','always_comb 中不能等待或延时')
       endif
-      let i=get(a:p.pair,i+1,i+1)+1
+      let after=get(a:p.pair,i+1,i+1)+1
+      if !a:gen | call s:CollectNames(a:p,i+1,after,'D14',a:proc.locals) | endif
+      let i=after
     endif
     return s:Item(a:p,i,a:proc,a:gen,a:depth+1)
   endif
@@ -1250,7 +1434,18 @@ function! s:Item(p,i,proc,gen,depth) abort
     if !procedural
       let a:p.complete=0
       if a:gen<2 | call s:GenHeader(a:p,i,close) | endif
-    elseif k!=# 'for'
+    elseif k==# 'for'
+      let outer=a:proc.locals
+      let a:proc.locals=copy(outer)
+      let first=i+2
+      if index(['integer','int','logic','bit','reg'],t[first])>=0
+        let parts=s:Parts(a:p,first,close,';')
+        call s:LocalDecl(a:p,first,parts[0][1],a:proc)
+        let first=parts[0][1]+1
+      endif
+      if !a:gen | call s:CollectNames(a:p,first,close,'D14',a:proc.locals) | endif
+    else
+      if !a:gen | call s:CollectNames(a:p,i+2,close,'D14',a:proc.locals) | endif
       call s:Expr(a:p,i+2,close,a:proc)
     endif
     let gen=procedural?a:gen:2
@@ -1261,6 +1456,7 @@ function! s:Item(p,i,proc,gen,depth) abort
     if k==# 'if' && get(t,after,'')==# 'else'
       let after=s:Item(a:p,after+1,a:proc,gen,a:depth+1)
     elseif k==# 'for' && procedural
+      let a:proc.locals=outer
       let a:p.complete=0
       let h=join(t[i+2:close-1],' ')
       let m=matchlist(h,'^\%(\%(integer\|int\) \)\?\(\h\w*\) = \d\+ ; \1 [<>]=\? \w\+ ; \(\h\w*\) \%(++\|--\)$')
@@ -1277,13 +1473,24 @@ function! s:Item(p,i,proc,gen,depth) abort
     return stop+1
   endif
   let end=i
+  " An assign may wrap before its target. Only recover after seeing '='.
+  let canSplit = k!=# 'assign'
   while end<a:p.limit && t[end]!=# ';'
     if index(['endmodule','end','endgenerate','endcase'],t[end])>=0 | break | endif
-    if end>i && (a:p.lines[end]>a:p.lines[end-1] || t[end]==# 'assign') && t[end-1]=~# '^[[:alnum:]_$)}\]]'
-          \ && (index(['assign','always','always_ff','always_comb','wire','logic','reg','input','output','localparam'],t[end])>=0
-          \ || (t[end]=~#s:id && index(['=','<='],t[end+1])>=0 && index(s:types,k)<0))
-      break
+    if canSplit && end>i && t[end-1]=~# '^[[:alnum:]_$)}\]]'
+      if k==# 'assign' && !procedural
+        let next = t[end]==# '(' ? s:AfterAttributes(a:p,end) : end
+        if t[next]=~#s:id && (index(s:moduleStarts,t[next])>=0 || !empty(s:InstanceHead(a:p,next+1,a:p.limit)))
+          break
+        endif
+      endif
+      if (a:p.lines[end]>a:p.lines[end-1] || t[end]==# 'assign')
+            \ && (index(['assign','always','always_ff','always_comb','wire','logic','reg','input','output','localparam'],t[end])>=0
+            \ || (t[end]=~#s:id && index(['=','<='],t[end+1])>=0 && index(s:types,k)<0))
+        break
+      endif
     endif
+    if t[end]==# '=' | let canSplit=1 | endif
     let end=get(a:p.pair,end,end)+1
   endwhile
   if end<=i | return i+1 | endif
@@ -1292,7 +1499,8 @@ function! s:Item(p,i,proc,gen,depth) abort
     let lhs=a:p.pair[lhs]+1
   endwhile
   if t[end]!=# ';' && (index(s:types,k)>=0 || k==# 'assign' || index(['=','<='],t[lhs])>=0 || k==# 'module')
-        \ && !has_key(a:p.c.broken,a:p.lines[end-1]) && (!a:p.uncertain || t[end]==# 'endmodule' || t[end]==# 'end') && t[end-1]!=# ','
+        \ && !has_key(a:p.c.broken,a:p.lines[end-1]) && t[end-1]!=# ','
+        \ && (!a:p.uncertain || (end<a:p.limit && !s:Opaque(a:p,a:p.lines[i],a:p.lines[end])))
     call s:Flag(a:p,end-1,'S01','语句可能缺少分号')
   endif
   call s:Statement(a:p,i,end,a:proc,a:gen)
@@ -1340,7 +1548,7 @@ function! s:Static(c, src, offset) abort
     if p.t[i] ==# 'endmodule'
       let p.lastline=p.lines[i]
       call s:Finish(p,1)
-      call s:CheckConnections(p)
+      call s:CheckNames(p)
       call s:Reset(p)
       let i += p.t[i+1] ==# ':' ? 3 : 1
     else

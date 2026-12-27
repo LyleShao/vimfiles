@@ -75,5 +75,29 @@ module demo_gen(input [3:0] a, output [3:0] y);
     endgenerate
 endmodule
 
-// 10  块注释放在最后，避免遮住前面的示例。
+// 10  Verilog-95 写法。端口方向和 reg 类型分开声明，q_o 合法。
+module demo_names(clk, d_i, q_o);
+    input clk, d_i;
+    output q_o;
+    reg q_o;
+    always @(posedge clk) begin
+        q_o <= d_i;
+        qcc <= d_i && clk;        // D14  E，需在模块内声明 reg qcc
+    end
+    assign qcm = d_i && q_o;      // D14  E，需在模块内声明 wire qcm
+    dff u_dff(.clk(clke),         // P09  E，改为已声明的 clk
+              .d(d_i), .q());
+endmodule
+
+// 11  改为 module demo_bad_header #(parameter DW = 8) ( ... );
+module #()                        // S22  E，模块名应放在 # 前
+demo_bad_header(
+    parameter DW = 8;             // S23  E，参数不能写在端口列表内
+    input wire [DW-1:0] d,
+    output wire [DW-1:0] q
+);
+    assign q = d;
+endmodule
+
+// 12  块注释放在最后，避免遮住前面的示例。
 /* 01.04a  在本行末尾补上星号和斜杠，结束注释。

@@ -1,0 +1,5 @@
+set cursorline cursorcolumn number
+colorscheme desert
+
+set guifont=Menlo:h15,Consolas:h15
+set lines=50 columns=160
